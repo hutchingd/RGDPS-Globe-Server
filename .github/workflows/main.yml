@@ -23,6 +23,7 @@ jobs:
     env:
       GS_PASSWORD: ${{ secrets.GLOBED_GS_PASSWORD || 'globed-internal-password-change-me' }}
       GAME_SERVER_ADDRESS: ${{ secrets.GAME_SERVER_ADDRESS }}
+      CENTRAL_SERVER_URL: ${{ secrets.CENTRAL_SERVER_URL }}
       GDPS_API_BASE_URL: ${{ secrets.GDPS_API_BASE_URL }}
       GDPS_API_AUTH_TOKEN: ${{ secrets.GDPS_API_AUTH_TOKEN }}
 
@@ -254,32 +255,38 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v cloudflared >/dev/null 2>&1; then
-            sudo curl -fsSL -o /usr/local/bin/cloudflared \
-              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-            sudo chmod +x /usr/local/bin/cloudflared
-          fi
-          nohup cloudflared tunnel --url http://localhost:4341 --no-autoupdate \
-            > globed/tunnels/central.log 2>&1 &
-          echo $! > globed/tunnels/central.pid
-
           url=""
-          for i in $(seq 1 60); do
-            url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' globed/tunnels/central.log | head -1 || true)
-            [ -n "$url" ] && break
-            sleep 1
-          done
+          if [ -n "${CENTRAL_SERVER_URL:-}" ]; then
+            wss="${CENTRAL_SERVER_URL%/}"
+            echo "Using stable central URL: $wss"
+          else
+            if ! command -v cloudflared >/dev/null 2>&1; then
+              sudo curl -fsSL -o /usr/local/bin/cloudflared \
+                https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+              sudo chmod +x /usr/local/bin/cloudflared
+            fi
+            nohup cloudflared tunnel --url http://localhost:4341 --no-autoupdate \
+              > globed/tunnels/central.log 2>&1 &
+            echo $! > globed/tunnels/central.pid
 
-          if [ -z "$url" ]; then
-            echo "Cloudflare tunnel failed to start"
-            tail -60 globed/tunnels/central.log || true
-            exit 1
+            for i in $(seq 1 60); do
+              url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' globed/tunnels/central.log | head -1 || true)
+              [ -n "$url" ] && break
+              sleep 1
+            done
+
+            if [ -z "$url" ]; then
+              echo "Cloudflare tunnel failed to start"
+              tail -60 globed/tunnels/central.log || true
+              exit 1
+            fi
+
+            wss="${url/https:/wss:}"
           fi
 
-          wss="${url/https:/wss:}"
           echo "WSS_URL=$wss" >> "$GITHUB_ENV"
           echo "$wss" > url.txt
-          echo "Central WSS URL: $wss"
+          echo "Central server URL: $wss"
 
       - name: Install Portwarp CLI
         shell: bash
@@ -323,7 +330,11 @@ jobs:
             echo "- **Server name:** RGDPS Globe Server"
             echo "- **Region:** South East Asia"
             echo ""
-            echo "This run's central URL changes every restart. Game traffic is forwarded through Portwarp to local port 15815."
+            if [ -n "${CENTRAL_SERVER_URL:-}" ]; then
+              echo "The central server URL is stable across restarts (Portwarp extra port). Game traffic is forwarded through Portwarp to local port 15815."
+            else
+              echo "This run's central URL changes every restart. Game traffic is forwarded through Portwarp to local port 15815."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           touch globed/.ready
 
