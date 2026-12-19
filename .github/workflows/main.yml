@@ -278,22 +278,31 @@ jobs:
           echo "$wss" > url.txt
           echo "Central WSS URL: $wss"
 
-      - name: Start Playit agent
+      - name: Install Portwarp CLI
         shell: bash
-        env:
-          PLAYIT_SECRET_KEY: ${{ secrets.PLAYIT_SECRET_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "$PLAYIT_SECRET_KEY" ]; then
-            echo "::warning title=Playit disabled::PLAYIT_SECRET_KEY secret is not set"
+          curl -fsSL https://portwarp.com/download/install.sh | bash
+          pwrp version
+
+      - name: Start Portwarp tunnel for game server
+        shell: bash
+        env:
+          PORTWARP_AUTH: ${{ secrets.PORTWARP_AUTH }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PORTWARP_AUTH" ]; then
+            echo "::warning title=Portwarp disabled::PORTWARP_AUTH secret is not set"
             exit 0
           fi
-          docker rm -f playit >/dev/null 2>&1 || true
-          docker run -d --name playit --network host \
-            -e SECRET_KEY="$PLAYIT_SECRET_KEY" \
-            ghcr.io/playit-cloud/playit-agent:2.1
+          mkdir -p "$HOME/.portwarp"
+          printf '%s' "$PORTWARP_AUTH" | base64 -d | tar -xzf - -C "$HOME"
+          chmod 700 "$HOME/.portwarp" || true
+          pwrp status
+          pwrp tunnels
+          pwrp connect --all --save --detach
           sleep 5
-          docker logs playit 2>&1 | tail -25 || true
+          pwrp ps --once
 
       - name: Publish connection info
         shell: bash
@@ -311,7 +320,7 @@ jobs:
             echo "- **Server name:** RGDPS Globe Server"
             echo "- **Region:** South East Asia"
             echo ""
-            echo "This run's central URL changes every restart. Keep the Playit tunnel on local port 4349 in the Playit dashboard."
+            echo "This run's central URL changes every restart. Game traffic is forwarded through Portwarp to local port 4349."
           } >> "$GITHUB_STEP_SUMMARY"
           touch globed/.ready
 
