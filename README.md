@@ -2,7 +2,7 @@
 
 Runs the Globed central server and game server on GitHub Actions, with:
 - Cloudflare quick tunnel for the central server (`wss://...`)
-- Portwarp tunnel for the game server (`tcp+udp` on local port `4349`)
+- Portwarp tunnel for the game server (`tcp+udp` on local port `15815`, matching the public port)
 - Automatic re-queue before the 6-hour GitHub Actions timeout
 - Persistent server data via Actions cache
 
@@ -22,7 +22,7 @@ Runs the Globed central server and game server on GitHub Actions, with:
 1. Create a free account at https://portwarp.com.
 2. Create a tunnel in the dashboard:
    - Protocol: `UDP + TCP` (or UDP)
-   - Local port: `4349`
+   - Local port: `15815`
    - Enable the tunnel and copy its public address into `GAME_SERVER_ADDRESS`.
 3. On a machine with a browser:
    ```bash

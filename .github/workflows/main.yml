@@ -165,7 +165,7 @@ jobs:
           game_address = os.environ.get("GAME_SERVER_ADDRESS", "").strip()
           if not game_config.exists():
               if not game_address:
-                  game_address = "udp://127.0.0.1:4349"
+                  game_address = "udp://127.0.0.1:15815"
               game_config.write_text(f'''memory_usage = 3
           compression_level = 3
           central_server_url = "tcp://central:4342"
@@ -180,12 +180,12 @@ jobs:
 
           [tcp]
           enable = true
-          address = "[::]:4349"
+          address = "[::]:15815"
 
           [udp]
           enable = true
           ping_only = false
-          address = "[::]:4349"
+          address = "[::]:15815"
           binds = 1
 
           [logging]
@@ -205,6 +205,9 @@ jobs:
               game_text = set_top_level(game_text, "server_region", '"South East Asia"')
               if game_address:
                   game_text = set_top_level(game_text, "server_address", toml_str(game_address))
+              # Qunet's ping advertises the listen port, so keep it equal to the public port
+              game_text = set_in_section(game_text, "tcp", "address", '"[::]:15815"')
+              game_text = set_in_section(game_text, "udp", "address", '"[::]:15815"')
               game_config.write_text(game_text)
           PY
 
@@ -228,8 +231,8 @@ jobs:
               volumes:
                 - ./game-data:/data
               ports:
-                - "4349:4349/tcp"
-                - "4349:4349/udp"
+                - "15815:15815/tcp"
+                - "15815:15815/udp"
           YAML
 
       - name: Start Globed servers
@@ -320,7 +323,7 @@ jobs:
             echo "- **Server name:** RGDPS Globe Server"
             echo "- **Region:** South East Asia"
             echo ""
-            echo "This run's central URL changes every restart. Game traffic is forwarded through Portwarp to local port 4349."
+            echo "This run's central URL changes every restart. Game traffic is forwarded through Portwarp to local port 15815."
           } >> "$GITHUB_STEP_SUMMARY"
           touch globed/.ready
 
