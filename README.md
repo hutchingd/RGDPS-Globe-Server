@@ -13,6 +13,7 @@ Runs the Globed central server and game server on GitHub Actions, with:
 | `PORTWARP_AUTH` | Base64-encoded `tar.gz` of the Portwarp CLI `~/.portwarp` login folder |
 | `GH_PAT` | GitHub token that can trigger Actions workflows |
 | `CENTRAL_SERVER_URL` | Stable public central server URL, e.g. `ws://host.pwrp.cc:12346` (extra Portwarp port mapped to local `4341`/TCP). If unset, a temporary Cloudflare `wss://` URL is created each run |
+| `GLOBED_ADMIN_IDS` | Optional comma-separated Geometry Dash **account IDs** to make `super_admins` in `central-data/config/users.toml`, e.g. `1536` |
 | `GAME_SERVER_ADDRESS` | Public Portwarp address from the tunnel dashboard, e.g. `udp://host.pwrp.cc:12345` |
 | `GLOBED_GS_PASSWORD` | Optional internal game-server password |
 | `GDPS_API_BASE_URL` | Optional GDPS API base URL |

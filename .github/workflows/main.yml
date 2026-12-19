@@ -24,6 +24,7 @@ jobs:
       GS_PASSWORD: ${{ secrets.GLOBED_GS_PASSWORD || 'globed-internal-password-change-me' }}
       GAME_SERVER_ADDRESS: ${{ secrets.GAME_SERVER_ADDRESS }}
       CENTRAL_SERVER_URL: ${{ secrets.CENTRAL_SERVER_URL }}
+      GLOBED_ADMIN_IDS: ${{ secrets.GLOBED_ADMIN_IDS }}
       GDPS_API_BASE_URL: ${{ secrets.GDPS_API_BASE_URL }}
       GDPS_API_AUTH_TOKEN: ${{ secrets.GDPS_API_AUTH_TOKEN }}
 
@@ -143,6 +144,33 @@ jobs:
               core_text = remove_top_level(core_text, "gd_api_auth_token")
 
           central_core.write_text(core_text)
+
+          # --- Users / admin config ---
+          admin_ids_raw = os.environ.get("GLOBED_ADMIN_IDS", "").strip()
+          admin_ids = []
+          for part in re.split(r"[,\s]+", admin_ids_raw):
+              if not part:
+                  continue
+              if not part.isdigit() or int(part) <= 0:
+                  raise SystemExit(f"Invalid GD account ID in GLOBED_ADMIN_IDS: {part!r}")
+              admin_ids.append(int(part))
+
+          users_config = central_config_dir / "users.toml"
+          if admin_ids or users_config.exists():
+              users_text = users_config.read_text() if users_config.exists() else ""
+              admin_line = "super_admins = [" + ", ".join(map(str, admin_ids)) + "]"
+              if re.search(r"(?m)^super_admins\s*=.*$", users_text):
+                  users_text = re.sub(
+                      r"(?m)^super_admins\s*=.*$", lambda _: admin_line, users_text, count=1
+                  )
+              else:
+                  idx = re.search(r"(?m)^\[", users_text)
+                  if idx:
+                      users_text = users_text[:idx.start()] + admin_line + "\n" + users_text[idx.start():]
+                  else:
+                      users_text = users_text.rstrip() + ("\n" if users_text.strip() else "") + admin_line + "\n"
+              users_config.write_text(users_text)
+          print(f"Configured super_admins: {admin_ids}")
 
           auth_config = central_config_dir / "auth.toml"
           if not auth_config.exists():
