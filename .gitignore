@@ -1,0 +1,4 @@
+globed/
+url.txt
+*.sqlite
+*.log

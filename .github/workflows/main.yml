@@ -1,0 +1,362 @@
+name: Globed Server
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Hourly fallback: with the concurrency group below, one run stays
+    # pending and starts automatically when the current run ends.
+    - cron: '7 * * * *'
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: globed-server
+  cancel-in-progress: false
+
+jobs:
+  run-server:
+    runs-on: ubuntu-latest
+    # GitHub-hosted runners have a hard 6 hour (360 min) limit per job.
+    timeout-minutes: 355
+    env:
+      GS_PASSWORD: ${{ secrets.GLOBED_GS_PASSWORD || 'globed-internal-password-change-me' }}
+      GAME_SERVER_ADDRESS: ${{ secrets.GAME_SERVER_ADDRESS }}
+      GDPS_API_BASE_URL: ${{ secrets.GDPS_API_BASE_URL }}
+      GDPS_API_AUTH_TOKEN: ${{ secrets.GDPS_API_AUTH_TOKEN }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore server data
+        id: cache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            globed/central-data
+            globed/game-data
+          key: globed-data-${{ github.run_id }}
+          restore-keys: |
+            globed-data-
+
+      - name: Create and update config files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p globed/central-data/config globed/game-data globed/tunnels
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import secrets
+          from pathlib import Path
+
+          def toml_str(value: str) -> str:
+              return json.dumps(value)
+
+          def set_top_level(text: str, key: str, value: str) -> str:
+              line = f"{key} = {value}"
+              pattern = re.compile(rf"(?m)^{re.escape(key)}\s*=.*$")
+              if pattern.search(text):
+                  return pattern.sub(lambda _: line, text, count=1)
+              # insert before the first [section], or append at the end
+              idx = re.search(r"(?m)^\[", text)
+              if idx:
+                  return text[:idx.start()] + line + "\n" + text[idx.start():]
+              return text.rstrip() + "\n" + line + "\n"
+
+          def remove_top_level(text: str, key: str) -> str:
+              return re.sub(rf"(?m)^{re.escape(key)}\s*=.*\n?", "", text)
+
+          def set_in_section(text: str, section: str, key: str, value: str) -> str:
+              line = f"{key} = {value}"
+              m = re.search(rf"(?ms)^\[{re.escape(section)}\]\n(.*?)(?=^\[|\Z)", text)
+              if not m:
+                  return text.rstrip() + f"\n\n[{section}]\n{line}\n"
+              body = m.group(1)
+              key_re = re.compile(rf"(?m)^{re.escape(key)}\s*=.*$")
+              if key_re.search(body):
+                  body = key_re.sub(lambda _: line, body, count=1)
+              else:
+                  body = body.rstrip("\n") + "\n" + line + "\n"
+              return text[:m.start()] + f"[{section}]\n" + body + text[m.end():]
+
+          gs_password = os.environ["GS_PASSWORD"]
+          gdps_url = os.environ.get("GDPS_API_BASE_URL", "").strip()
+          gdps_token = os.environ.get("GDPS_API_AUTH_TOKEN", "").strip()
+
+          # --- Central server config ---
+          central_config_dir = Path("globed/central-data/config")
+          central_core = central_config_dir / "core.toml"
+          if not central_core.exists():
+              central_core.write_text(f'''memory_usage = 3
+          compression_level = 3
+          enable_stat_tracking = false
+          gs_password = {toml_str(gs_password)}
+          gs_tcp_address = "[::]:4342"
+
+          [logging]
+          file_enabled = true
+          directory = "logs"
+          file_level = "debug"
+          console_level = "info"
+          filename = "central-server.log"
+          rolling = false
+          retention_days = 7
+
+          [quic]
+          enable = false
+          address = "[::]:4341"
+          tls_cert = ""
+          tls_key = ""
+
+          [tcp]
+          enable = true
+          address = "[::]:4340"
+
+          [ws]
+          enable = true
+          address = "[::]:4341"
+
+          [udp]
+          enable = true
+          ping_only = true
+          address = "[::]:4340"
+          ''')
+
+          core_text = central_core.read_text()
+          core_text = set_top_level(core_text, "gs_password", toml_str(gs_password))
+          core_text = set_in_section(core_text, "ws", "enable", "true")
+          core_text = set_in_section(core_text, "ws", "address", '"[::]:4341"')
+
+          if gdps_url:
+              core_text = set_top_level(core_text, "gd_api_base_url", toml_str(gdps_url))
+          else:
+              core_text = remove_top_level(core_text, "gd_api_base_url")
+
+          if gdps_token:
+              core_text = set_top_level(core_text, "gd_api_auth_token", toml_str(gdps_token))
+          else:
+              core_text = remove_top_level(core_text, "gd_api_auth_token")
+
+          central_core.write_text(core_text)
+
+          auth_config = central_config_dir / "auth.toml"
+          if not auth_config.exists():
+              auth_config.write_text(f'''secret_key = "{secrets.token_hex(32)}"
+          token_expiry = 86400
+          enable_argon = false
+          argon_url = "https://argon.globed.dev"
+          argon_token = ""
+          trust_token_key = ""
+          ''')
+          else:
+              auth_text = auth_config.read_text()
+              if re.search(r"(?m)^enable_argon\s*=", auth_text):
+                  auth_text = re.sub(r"(?m)^enable_argon\s*=.*$", "enable_argon = false", auth_text, count=1)
+              else:
+                  auth_text = "enable_argon = false\n" + auth_text
+              auth_config.write_text(auth_text)
+
+          # --- Game server config ---
+          game_config = Path("globed/game-data/config.toml")
+          game_address = os.environ.get("GAME_SERVER_ADDRESS", "").strip()
+          if not game_config.exists():
+              if not game_address:
+                  game_address = "udp://127.0.0.1:4349"
+              game_config.write_text(f'''memory_usage = 3
+          compression_level = 3
+          central_server_url = "tcp://central:4342"
+          central_server_password = {toml_str(gs_password)}
+          server_name = "RGDPS Globe Server"
+          server_id = "main-server"
+          server_region = "South East Asia"
+          server_address = {toml_str(game_address)}
+          enable_stat_tracking = false
+          tickrate = 30
+          verify_script_signatures = true
+
+          [tcp]
+          enable = true
+          address = "[::]:4349"
+
+          [udp]
+          enable = true
+          ping_only = false
+          address = "[::]:4349"
+          binds = 1
+
+          [logging]
+          file_enabled = true
+          directory = "logs"
+          file_level = "debug"
+          console_level = "info"
+          filename = "game-server.log"
+          rolling = false
+          retention_days = 7
+          ''')
+          else:
+              game_text = game_config.read_text()
+              game_text = set_top_level(game_text, "central_server_url", '"tcp://central:4342"')
+              game_text = set_top_level(game_text, "central_server_password", toml_str(gs_password))
+              game_text = set_top_level(game_text, "server_name", '"RGDPS Globe Server"')
+              game_text = set_top_level(game_text, "server_region", '"South East Asia"')
+              if game_address:
+                  game_text = set_top_level(game_text, "server_address", toml_str(game_address))
+              game_config.write_text(game_text)
+          PY
+
+          cat > globed/docker-compose.yml <<'YAML'
+          services:
+            central:
+              image: ghcr.io/globedgd/central-server:latest
+              container_name: globed-central
+              restart: unless-stopped
+              volumes:
+                - ./central-data:/data
+              ports:
+                - "4341:4341/tcp"
+
+            game:
+              image: ghcr.io/globedgd/game-server:latest
+              container_name: globed-game
+              restart: unless-stopped
+              depends_on:
+                - central
+              volumes:
+                - ./game-data:/data
+              ports:
+                - "4349:4349/tcp"
+                - "4349:4349/udp"
+          YAML
+
+      - name: Start Globed servers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd globed
+          docker compose up -d central
+          sleep 5
+          docker compose up -d game
+          sleep 3
+          docker compose ps
+          echo "--- central logs ---"
+          docker logs globed-central 2>&1 | tail -15 || true
+          echo "--- game logs ---"
+          docker logs globed-game 2>&1 | tail -15 || true
+
+      - name: Start Cloudflare tunnel for central server
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cloudflared >/dev/null 2>&1; then
+            sudo curl -fsSL -o /usr/local/bin/cloudflared \
+              https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+            sudo chmod +x /usr/local/bin/cloudflared
+          fi
+          nohup cloudflared tunnel --url http://localhost:4341 --no-autoupdate \
+            > globed/tunnels/central.log 2>&1 &
+          echo $! > globed/tunnels/central.pid
+
+          url=""
+          for i in $(seq 1 60); do
+            url=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' globed/tunnels/central.log | head -1 || true)
+            [ -n "$url" ] && break
+            sleep 1
+          done
+
+          if [ -z "$url" ]; then
+            echo "Cloudflare tunnel failed to start"
+            tail -60 globed/tunnels/central.log || true
+            exit 1
+          fi
+
+          wss="${url/https:/wss:}"
+          echo "WSS_URL=$wss" >> "$GITHUB_ENV"
+          echo "$wss" > url.txt
+          echo "Central WSS URL: $wss"
+
+      - name: Start Playit agent
+        shell: bash
+        env:
+          PLAYIT_SECRET_KEY: ${{ secrets.PLAYIT_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PLAYIT_SECRET_KEY" ]; then
+            echo "::warning title=Playit disabled::PLAYIT_SECRET_KEY secret is not set"
+            exit 0
+          fi
+          docker rm -f playit >/dev/null 2>&1 || true
+          docker run -d --name playit --network host \
+            -e SECRET_KEY="$PLAYIT_SECRET_KEY" \
+            ghcr.io/playit-cloud/playit-agent:2.1
+          sleep 5
+          docker logs playit 2>&1 | tail -25 || true
+
+      - name: Publish connection info
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## Globed server is running"
+            echo ""
+            echo "- **Central server URL:** \`${WSS_URL}\`"
+            if [ -n "${GAME_SERVER_ADDRESS:-}" ]; then
+              echo "- **Game server address:** \`${GAME_SERVER_ADDRESS}\`"
+            else
+              echo "- **Game server address:** ⚠️ \`GAME_SERVER_ADDRESS\` secret is not set, so the game server is advertising the local fallback address."
+            fi
+            echo "- **Server name:** RGDPS Globe Server"
+            echo "- **Region:** South East Asia"
+            echo ""
+            echo "This run's central URL changes every restart. Keep the Playit tunnel on local port 4349 in the Playit dashboard."
+          } >> "$GITHUB_STEP_SUMMARY"
+          touch globed/.ready
+
+      - name: Upload URL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: globed-url-${{ github.run_id }}
+          path: url.txt
+          retention-days: 1
+
+      - name: Keep server alive (5h 10m)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sleep 18600
+          echo "Reached end of keep-alive window."
+          docker compose -f globed/docker-compose.yml ps || true
+
+      - name: Save server data
+        if: always()
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            globed/central-data
+            globed/game-data
+          key: globed-data-${{ github.run_id }}
+
+      - name: Queue next run
+        if: always()
+        shell: bash
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          if [ ! -f globed/.ready ]; then
+            echo "Server did not become ready; not queuing next run (hourly schedule will retry)."
+            exit 0
+          fi
+          if [ -z "$GH_PAT" ]; then
+            echo "GH_PAT secret is not set; the hourly schedule will start the next run."
+            exit 0
+          fi
+          curl -fsS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_PAT" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/main.yml/dispatches" \
+            -d "{\"ref\":\"${GITHUB_REF_NAME}\"}"
+          echo "Queued next workflow run."
